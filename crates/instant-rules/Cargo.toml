@@ -1,0 +1,14 @@
+[package]
+name = "instant-rules"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "The rules of an Instant Markets trade: money arithmetic, refusals, the signed reading's bytes and the Up/Down rule"
+license = "UNLICENSED"
+publish = false
+
+[dependencies]
+instant-module-interface = { path = "../instant-module-interface" }
+
+[dev-dependencies]
+proptest = "1"

@@ -1,0 +1,30 @@
+[package]
+name = "updown-module"
+version = "0.1.0"
+description = "Instant Markets rule module 1 (Up/Down) on Solana: a read-only program the vault asks by CPI"
+edition.workspace = true
+rust-version.workspace = true
+license = "UNLICENSED"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "lib"]
+name = "updown_module"
+
+[features]
+default = []
+no-entrypoint = []
+custom-heap = []
+custom-panic = []
+
+[dependencies]
+instant-module-interface = { path = "../../crates/instant-module-interface" }
+instant-rules = { path = "../../crates/instant-rules" }
+solana-account-info = "3"
+solana-cpi = "3.1"
+solana-program-entrypoint = "3.1"
+solana-program-error = "3"
+solana-pubkey = "3"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }

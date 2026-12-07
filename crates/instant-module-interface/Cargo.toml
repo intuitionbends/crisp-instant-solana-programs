@@ -1,0 +1,10 @@
+[package]
+name = "instant-module-interface"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "The rule-module ABI of the Instant Markets vault on Solana: what the vault sends a module and what a module answers"
+license = "UNLICENSED"
+publish = false
+
+[dependencies]
