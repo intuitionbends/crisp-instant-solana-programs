@@ -32,7 +32,7 @@ pub enum VaultError {
     OverBalanceCap,
     #[msg("Not enough balance")]
     InsufficientBalance,
-    #[msg("Not enough free house money")]
+    #[msg("Not enough money in the treasury")]
     InsufficientHouse,
     #[msg("The fee rate is above the vault's limit")]
     FeeAboveLimit,
@@ -74,4 +74,18 @@ pub enum VaultError {
     ModuleNotOpen,
     #[msg("The module is not closed")]
     ModuleNotClosed,
+    #[msg("Only the allocator may do this")]
+    NotAllocator,
+    #[msg("An event id may not be 0")]
+    BadEventId,
+    #[msg("The pool still has an open trade or locked money")]
+    PoolBusy,
+    #[msg("Pool moves must be whole units")]
+    NotWholeUnits,
+    #[msg("Not enough free money in the pool")]
+    InsufficientPool,
+    #[msg("A trade named for release is open, not handed back by an exit")]
+    NotStale,
+    #[msg("A settle or void item is not of the batch's event")]
+    WrongEvent,
 }

@@ -1,12 +1,21 @@
-//! The batches the operator sends, with BSC's semantics:
+//! The batches the operator sends, with BSC's semantics (InstantVault v1, one pool per event):
 //!
 //! - `open_trades` fills orders. Each order is checked in the BSC vault's order (`_open`); one that fails is
 //!   rejected on its own, takes nothing, and the batch goes on, so one player changing their own state cannot stop
 //!   everyone else's trades (BSC audit A-01). A reading the oracle did not sign fails the whole batch.
-//! - `settle_trades` asks each trade's module how it came out and moves the money. A trade already final, or handed
-//!   back by its player's exit, is skipped, so a retried batch is harmless (A-02). Anything else that does not
-//!   decide a trade means the operator sent a bad proof, and fails the batch with the item's index.
+//! - `settle_trades` asks each trade's module how it came out and moves the money. A trade already final is skipped,
+//!   so a retried batch is harmless (A-02); a trade handed back by its player's exit is skipped too, and its lock goes
+//!   back to its pool. Anything else that does not decide a trade means the operator sent a bad proof, and fails the
+//!   batch with the item's index.
 //! - `void_trades` returns trades whole with any non-zero reason, and never asks a module.
+//!
+//! **One event per batch.** Every batch names one event (`event_id`, once) and its pool account. Every order of an
+//! open batch is of that event: the session key's signature covers the whole transaction, the batch's event included,
+//! so the event is not repeated per order. A settle or void item of another event fails the transaction
+//! (`WrongEvent`), as an operator bug and not a player refusal. A batch writes only its pool and its players, never the
+//! vault, so batches of different events run in parallel, each paid by its own fee payer (never the operator, which
+//! signs read-only). An open batch whose pool does not exist (never opened, or closed) refuses each order
+//! `PoolClosed`, as BSC does for a missing pool.
 //!
 //! What is Solana's own: accounts after the named ones are first the batch's modules (pairs of registry entry and
 //! program), then players and signers, which items name by index so that one account serves many items. Modules
@@ -19,9 +28,9 @@
 //! requests are written into one reused buffer, answers are read in place, and each batch's event is written once
 //! (`emit.rs`). That is what lets one transaction carry as many trades as its 4,096 bytes and 64 accounts allow.
 
-use anchor_lang::prelude::*;
+use anchor_lang::{prelude::*, AccountDeserialize, AccountSerialize};
 use instant_module_interface::{self as mi, Outcome};
-use instant_rules::{amounts, daily_loss_ok, day_of, fee_within, settle, Reading, Refusal, MIN_PRICE_X100};
+use instant_rules::{amounts, daily_loss_ok, day_of, fee_within, settle, EventReading, Refusal, MIN_PRICE_X100};
 
 use super::{base, check_players, now, player_mut, player_ref};
 use crate::{
@@ -35,9 +44,10 @@ use crate::{
 };
 
 /// One order, as the house fills it. The order's own fields (BSC's `Order`) are covered by the signature of the
-/// session key named by `signer`, which signs the transaction: wallet (through `player`), module, market, side,
-/// stake, lowest price, highest fee, terms, trade id (BSC's nonce and order digest) and deadline. `price_x100` and
-/// `fee_bps` are the house's for this trade; `entry` indexes the batch's readings the module opens it on.
+/// session key named by `signer`, which signs the transaction: wallet (through `player`), module, market, side, stake,
+/// lowest price, highest fee, terms, trade id (BSC's nonce and order digest) and deadline, and the batch's event, which
+/// the transaction carries once for all its orders. `price_x100` and `fee_bps` are the house's for this trade; `entry`
+/// indexes the batch's readings the module opens it on.
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Debug)]
 pub struct Fill {
     pub trade_id: [u8; 16],
@@ -78,52 +88,90 @@ pub struct VoidItem {
 #[derive(Accounts)]
 pub struct OpenTrades<'info> {
     pub operator: Signer<'info>,
-    #[account(mut, has_one = operator @ VaultError::NotOperator)]
+    #[account(has_one = operator @ VaultError::NotOperator)]
     pub vault: Box<Account<'info, Vault>>,
+    /// CHECK: the batch event's pool, at `["pool", vault, event_id]`; it may not exist, which refuses every order
+    /// `PoolClosed`. `load_pool` checks its address, its owner and its contents.
+    #[account(mut)]
+    pub pool: UncheckedAccount<'info>,
     /// CHECK: the instructions sysvar; `batch_readings` checks its address.
     pub instructions: UncheckedAccount<'info>,
 }
 
 #[event_cpi]
 #[derive(Accounts)]
+#[instruction(event_id: u64)]
 pub struct SettleTrades<'info> {
     pub operator: Signer<'info>,
-    #[account(mut, has_one = operator @ VaultError::NotOperator)]
+    #[account(has_one = operator @ VaultError::NotOperator)]
     pub vault: Box<Account<'info, Vault>>,
+    /// The batch event's pool. It exists: it cannot close while it has an open trade.
+    #[account(mut, has_one = vault @ VaultError::BadAccounts, seeds = [POOL_SEED, vault.key().as_ref(), &event_id.to_le_bytes()], bump = pool.bump)]
+    pub pool: Box<Account<'info, Pool>>,
     /// CHECK: the instructions sysvar; `batch_readings` checks its address.
     pub instructions: UncheckedAccount<'info>,
 }
 
 #[event_cpi]
 #[derive(Accounts)]
+#[instruction(event_id: u64)]
 pub struct VoidTrades<'info> {
     pub operator: Signer<'info>,
-    #[account(mut, has_one = operator @ VaultError::NotOperator)]
+    #[account(has_one = operator @ VaultError::NotOperator)]
     pub vault: Box<Account<'info, Vault>>,
+    #[account(mut, has_one = vault @ VaultError::BadAccounts, seeds = [POOL_SEED, vault.key().as_ref(), &event_id.to_le_bytes()], bump = pool.bump)]
+    pub pool: Box<Account<'info, Pool>>,
 }
 
-/// Why the readings an item names cannot serve it, if they cannot: each must be in the batch and of the trade's
-/// market (BSC `_gather`).
-fn readings_refusal(idx: &[u8], readings: &[Reading], market_id: u64) -> Option<Refusal> {
+/// Why the readings an item names cannot serve it, if they cannot: each must be in the batch and a reading of the
+/// trade's event and market (BSC `_gather`).
+fn readings_refusal(idx: &[u8], readings: &[EventReading], event_id: u64, market_id: u64) -> Option<Refusal> {
     if idx.len() > MAX_READINGS_PER_TRADE {
         return Some(Refusal::BadReadingIndex);
     }
     for &i in idx {
         match readings.get(i as usize) {
             None => return Some(Refusal::BadReadingIndex),
-            Some(r) if r.market_id != market_id => return Some(Refusal::WrongMarket),
+            Some(r) if r.event_id != event_id || r.reading.market_id != market_id => return Some(Refusal::WrongMarket),
             Some(_) => {}
         }
     }
     None
 }
 
-/// Writes an item's readings into a module request: their count, then each.
-fn put_readings(buf: &mut Vec<u8>, idx: &[u8], readings: &[Reading]) {
+/// Writes an item's readings into a module request: their count, then each (the module sees only the reading).
+fn put_readings(buf: &mut Vec<u8>, idx: &[u8], readings: &[EventReading]) {
     buf.push(idx.len() as u8);
     for &i in idx {
-        readings[i as usize].encode_into(buf);
+        readings[i as usize].reading.encode_into(buf);
     }
+}
+
+/// The open batch's pool, if it is open: an account of this program, a `Pool` of this vault and event, at its PDA,
+/// and writable. If nothing of this program is at the address, the address must still be the event's PDA, and the
+/// pool is closed.
+fn load_pool(ai: &AccountInfo, vault: &Pubkey, event_id: u64, program_id: &Pubkey) -> Result<Option<Pool>> {
+    require!(event_id != 0, VaultError::BadEventId);
+    let id = event_id.to_le_bytes();
+    if *ai.owner == *program_id && !ai.data_is_empty() {
+        let pool = Pool::try_deserialize(&mut &ai.try_borrow_data()?[..])?;
+        require!(pool.vault == *vault && pool.event_id == event_id && ai.is_writable, VaultError::BadAccounts);
+        let key = Pubkey::create_program_address(&[POOL_SEED, vault.as_ref(), &id, &[pool.bump]], program_id)
+            .map_err(|_| error!(VaultError::BadAccounts))?;
+        require_keys_eq!(key, *ai.key, VaultError::BadAccounts);
+        Ok(Some(pool))
+    } else {
+        let (key, _) = Pubkey::find_program_address(&[POOL_SEED, vault.as_ref(), &id], program_id);
+        require_keys_eq!(key, *ai.key, VaultError::BadAccounts);
+        Ok(None)
+    }
+}
+
+/// Writes an open batch's pool back.
+fn store_pool(ai: &AccountInfo, pool: &Pool) -> Result<()> {
+    let mut data = ai.try_borrow_mut_data()?;
+    let mut w: &mut [u8] = &mut data;
+    pool.try_serialize(&mut w)
 }
 
 // ---------------------------------------------------------------------------------------------------------- fill
@@ -138,7 +186,7 @@ struct OrderFacts {
     entry: Option<Refusal>,
 }
 
-/// The vault's settings an order is checked against, read once.
+/// The vault's settings an order is checked against, read once, and whether the batch's pool is open.
 struct Book {
     now: i64,
     day: i64,
@@ -146,6 +194,7 @@ struct Book {
     ceiling_bps: u16,
     rounds_up: bool,
     max_price_x100: u16,
+    pool_open: bool,
 }
 
 /// Whether an order passes every check before the module that depends on nothing earlier in the batch, so that its
@@ -159,6 +208,7 @@ fn reaches_module(f: &Fill, o: &OrderFacts, b: &Book, mods: &[ModuleRef]) -> boo
         && f.price_x100 >= f.min_price_x100
         && (MIN_PRICE_X100..=b.max_price_x100).contains(&f.price_x100)
         && fee_within(f.stake_units, f.fee_bps, b.ceiling_bps, f.max_fee_bps, b.rounds_up)
+        && b.pool_open
         && o.module.is_some_and(|m| mods[m as usize].open)
         && o.entry.is_none()
         && f.terms.len() <= mi::MAX_TERMS
@@ -208,6 +258,9 @@ fn check_fill(
     if !daily_loss_ok(p.day == b.day, p.day_loss_units, p.open_stake_units, f.stake_units, daily) {
         return no(Refusal::DailyLossLimit);
     }
+    if !b.pool_open {
+        return no(Refusal::PoolClosed);
+    }
     let liability = amounts(f.stake_units, f.fee_bps, f.price_x100, b.rounds_up).liability;
     if liability > room_units {
         return no(Refusal::HouseShort);
@@ -237,10 +290,16 @@ enum Filled {
     Rejected { why: u8, code: u16 },
 }
 
-pub fn handle_open_trades<'info>(ctx: Context<'info, OpenTrades<'info>>, modules: u8, fills: Vec<Fill>) -> Result<()> {
+pub fn handle_open_trades<'info>(
+    ctx: Context<'info, OpenTrades<'info>>,
+    event_id: u64,
+    modules: u8,
+    fills: Vec<Fill>,
+) -> Result<()> {
     let program_id = ctx.program_id;
     let vault_key = ctx.accounts.vault.key();
     require!(!ctx.accounts.vault.paused, VaultError::IsPaused);
+    let mut pool = load_pool(&ctx.accounts.pool, &vault_key, event_id, program_id)?;
     let readings = batch_readings(&ctx.accounts.instructions, &ctx.accounts.vault)?;
     let ra = ctx.remaining_accounts;
     let first = 2 * modules as usize;
@@ -259,6 +318,7 @@ pub fn handle_open_trades<'info>(ctx: Context<'info, OpenTrades<'info>>, modules
         ceiling_bps: v.fee_bps,
         rounds_up: v.fee_rounds_up,
         max_price_x100: v.max_price_x100,
+        pool_open: pool.is_some(),
     };
 
     // First pass: what each order is, read before anything changes.
@@ -273,7 +333,7 @@ pub fn handle_open_trades<'info>(ctx: Context<'info, OpenTrades<'info>>, modules
         facts.push(OrderFacts {
             permission,
             module: mods.iter().position(|m| m.id == f.module).map(|m| m as u8),
-            entry: readings_refusal(&f.entry, &readings, f.market_id),
+            entry: readings_refusal(&f.entry, &readings, event_id, f.market_id),
         });
     }
 
@@ -312,7 +372,7 @@ pub fn handle_open_trades<'info>(ctx: Context<'info, OpenTrades<'info>>, modules
     }
 
     // Second pass, in order: each order's full check against its player as the batch has left them.
-    let free_units = v.house_free / book.unit;
+    let free_units = pool.as_ref().map_or(0, |p| p.free / book.unit);
     let mut lock_units: u64 = 0;
     let mut results = Vec::with_capacity(fills.len());
     for (i, f) in fills.iter().enumerate() {
@@ -327,6 +387,7 @@ pub fn handle_open_trades<'info>(ctx: Context<'info, OpenTrades<'info>>, modules
                 let epoch = p.epoch;
                 p.slots[slot] = TradeSlot {
                     trade_id: f.trade_id,
+                    event_id,
                     market_id: f.market_id,
                     stake_units: f.stake_units,
                     deadline: f.deadline,
@@ -345,17 +406,23 @@ pub fn handle_open_trades<'info>(ctx: Context<'info, OpenTrades<'info>>, modules
         }
     }
 
-    let lock = base(lock_units, book.unit)?;
-    let v = &mut ctx.accounts.vault;
-    v.house_free = v.house_free.checked_sub(lock).ok_or(VaultError::Overflow)?;
-    v.house_locked = v.house_locked.checked_add(lock).ok_or(VaultError::Overflow)?;
-    v.last_operator_at = t;
+    // The pool moves once for the whole batch; the vault not at all.
+    let opened_n = results.iter().filter(|r| matches!(r, Filled::Opened { .. })).count();
+    if let Some(pool) = pool.as_mut() {
+        if opened_n > 0 {
+            let lock = base(lock_units, book.unit)?;
+            pool.free = pool.free.checked_sub(lock).ok_or(VaultError::Overflow)?;
+            pool.locked = pool.locked.checked_add(lock).ok_or(VaultError::Overflow)?;
+            pool.open_trades = pool.open_trades.checked_add(opened_n as u32).ok_or(VaultError::Overflow)?;
+            store_pool(&ctx.accounts.pool, pool)?;
+        }
+    }
 
     // One event for the batch, written once.
-    let opened_n = results.iter().filter(|r| matches!(r, Filled::Opened { .. })).count();
     let rejected_n = results.len() - opened_n;
-    let mut ev = EventBuf::new::<OpenBatch>(32 + 4 + opened_n * TRADE_OPENED_LEN + 4 + rejected_n * ORDER_REJECTED_LEN);
+    let mut ev = EventBuf::new::<OpenBatch>(32 + 8 + 4 + opened_n * TRADE_OPENED_LEN + 4 + rejected_n * ORDER_REJECTED_LEN);
     ev.put(&vault_key)?;
+    ev.put(&event_id)?;
     ev.len_prefix(opened_n);
     for (i, (f, r)) in fills.iter().zip(results.iter()).enumerate() {
         if let Filled::Opened { state, epoch } = r {
@@ -398,6 +465,8 @@ fn refuse_settle(i: usize, why: Refusal, code: u16) -> Error {
 #[derive(Clone, Copy)]
 enum SettleFacts {
     Skip(Refusal),
+    /// Handed back by its player's exit: its lock goes back to the pool.
+    Stale,
     Live { module: u8 },
 }
 
@@ -406,9 +475,54 @@ enum Ended {
     Settled { outcome: u8, returned: u64, fee: u64 },
     Voided { reason: [u8; 32], returned: u64 },
     Skipped { why: u8 },
+    /// Handed back by an exit, now released: skipped as `StaleTrade`, its lock (base units) back to the pool.
+    Released { released: u64 },
 }
 
-pub fn handle_settle_trades<'info>(ctx: Context<'info, SettleTrades<'info>>, modules: u8, items: Vec<SettleItem>) -> Result<()> {
+/// A batch's money for its pool, in units, as the launch vault moved its house: `gain` goes to free money (a settled
+/// trade's `house_gain` already holds its lock coming back, where it does; a void or a release adds its lock
+/// explicitly), `release` comes off locked money, `fees` go to the pool's fees.
+#[derive(Default)]
+struct PoolMoves {
+    gain: u64,
+    release: u64,
+    fees: u64,
+    /// Trades that stopped counting as open.
+    ended: u32,
+}
+
+impl PoolMoves {
+    /// A trade whose lock goes back to free money whole: a void, or a handed-back trade's release.
+    fn unlock(&mut self, liability: u64) -> Result<()> {
+        self.release = self.release.checked_add(liability).ok_or(VaultError::Overflow)?;
+        self.gain = self.gain.checked_add(liability).ok_or(VaultError::Overflow)?;
+        self.ended += 1;
+        Ok(())
+    }
+
+    fn apply(&self, pool: &mut Pool, unit: u64) -> Result<()> {
+        pool.locked = pool.locked.checked_sub(base(self.release, unit)?).ok_or(VaultError::Overflow)?;
+        pool.free = pool.free.checked_add(base(self.gain, unit)?).ok_or(VaultError::Overflow)?;
+        pool.fees = pool.fees.checked_add(base(self.fees, unit)?).ok_or(VaultError::Overflow)?;
+        pool.open_trades = pool.open_trades.checked_sub(self.ended).ok_or(VaultError::Overflow)?;
+        Ok(())
+    }
+}
+
+/// Releases a handed-back trade's lock: the slot becomes final, the pool gets the liability back. Base units.
+fn release_slot(slot: &mut TradeSlot, moves: &mut PoolMoves, unit: u64, rounds_up: bool) -> Result<u64> {
+    let liability = amounts(slot.stake_units, slot.fee_bps, slot.price_x100, rounds_up).liability;
+    slot.status = SLOT_FINAL;
+    moves.unlock(liability)?;
+    base(liability, unit)
+}
+
+pub fn handle_settle_trades<'info>(
+    ctx: Context<'info, SettleTrades<'info>>,
+    event_id: u64,
+    modules: u8,
+    items: Vec<SettleItem>,
+) -> Result<()> {
     let program_id = ctx.program_id;
     let vault_key = ctx.accounts.vault.key();
     let readings = batch_readings(&ctx.accounts.instructions, &ctx.accounts.vault)?;
@@ -426,15 +540,16 @@ pub fn handle_settle_trades<'info>(ctx: Context<'info, SettleTrades<'info>>, mod
         let p = player_ref(&ra[it.player as usize])?;
         let Some(k) = p.slot_of(&it.trade_id) else { return Err(refuse_settle(i, Refusal::UnknownTrade, 0)) };
         let slot = &p.slots[k];
+        require!(slot.event_id == event_id, VaultError::WrongEvent);
         facts.push(match slot.status {
             SLOT_FINAL => SettleFacts::Skip(Refusal::AlreadyFinal),
-            SLOT_STALE => SettleFacts::Skip(Refusal::StaleTrade),
+            SLOT_STALE => SettleFacts::Stale,
             _ => {
                 // A closed module still decides the trades opened under it.
                 let Some(m) = mods.iter().position(|x| x.id == slot.module) else {
                     return Err(refuse_settle(i, Refusal::UnknownModule, 0));
                 };
-                if let Some(why) = readings_refusal(&it.evidence, &readings, slot.market_id) {
+                if let Some(why) = readings_refusal(&it.evidence, &readings, slot.event_id, slot.market_id) {
                     return Err(refuse_settle(i, why, 0));
                 }
                 SettleFacts::Live { module: m as u8 }
@@ -475,7 +590,7 @@ pub fn handle_settle_trades<'info>(ctx: Context<'info, SettleTrades<'info>>, mod
     }
 
     // Second pass, in order.
-    let (mut gain, mut release, mut fees) = (0u64, 0u64, 0u64);
+    let mut moves = PoolMoves::default();
     let mut ended = Vec::with_capacity(items.len());
     for (i, it) in items.iter().enumerate() {
         if let SettleFacts::Skip(why) = facts[i] {
@@ -484,11 +599,12 @@ pub fn handle_settle_trades<'info>(ctx: Context<'info, SettleTrades<'info>>, mod
         }
         let mut p = player_mut(&ra[it.player as usize])?;
         let k = p.slot_of(&it.trade_id).ok_or_else(|| refuse_settle(i, Refusal::UnknownTrade, 0))?;
-        // The same trade named twice: the first settled it.
+        // The same trade named twice: the first settled or released it.
         match p.slots[k].status {
             SLOT_OPEN => {}
             SLOT_STALE => {
-                ended.push(Ended::Skipped { why: Refusal::StaleTrade as u8 });
+                let released = release_slot(&mut p.slots[k], &mut moves, unit, rounds_up)?;
+                ended.push(Ended::Released { released });
                 continue;
             }
             _ => {
@@ -518,9 +634,10 @@ pub fn handle_settle_trades<'info>(ctx: Context<'info, SettleTrades<'info>>, mod
             p.day_loss_units = p.day_loss_units.checked_add(s.loss).ok_or(VaultError::Overflow)?;
         }
         p.slots[k].status = SLOT_FINAL;
-        gain = gain.checked_add(s.house_gain).ok_or(VaultError::Overflow)?;
-        release = release.checked_add(s.release).ok_or(VaultError::Overflow)?;
-        fees = fees.checked_add(s.fee).ok_or(VaultError::Overflow)?;
+        moves.gain = moves.gain.checked_add(s.house_gain).ok_or(VaultError::Overflow)?;
+        moves.release = moves.release.checked_add(s.release).ok_or(VaultError::Overflow)?;
+        moves.fees = moves.fees.checked_add(s.fee).ok_or(VaultError::Overflow)?;
+        moves.ended += 1;
         ended.push(if outcome == Outcome::Void {
             Ended::Voided { reason: a.void_reason, returned: back }
         } else {
@@ -528,30 +645,35 @@ pub fn handle_settle_trades<'info>(ctx: Context<'info, SettleTrades<'info>>, mod
         });
     }
 
-    let v = &mut ctx.accounts.vault;
-    v.house_free = v.house_free.checked_add(base(gain, unit)?).ok_or(VaultError::Overflow)?;
-    v.house_locked = v.house_locked.checked_sub(base(release, unit)?).ok_or(VaultError::Overflow)?;
-    v.fees = v.fees.checked_add(base(fees, unit)?).ok_or(VaultError::Overflow)?;
-    v.last_operator_at = t;
-    emit_ends::<SettleBatch>(&ctx.accounts.event_authority.to_account_info(), ra, &vault_key, &ended, |i| (items[i].trade_id, items[i].player), true)
+    moves.apply(&mut ctx.accounts.pool, unit)?;
+    emit_ends::<SettleBatch>(&ctx.accounts.event_authority.to_account_info(), ra, &vault_key, event_id, &ended, |i| (items[i].trade_id, items[i].player), true)
 }
 
-/// Writes a settle or void batch's event: the vault, then (for a settle) the settled, then the voided, then the
-/// skipped, each a Borsh vector, as `SettleBatch` and `VoidBatch` declare them.
+/// Writes a settle or void batch's event: the vault and the event, then (for a settle) the settled, then the voided,
+/// then the skipped, then the released, each a Borsh vector, as `SettleBatch` and `VoidBatch` declare them. A released
+/// trade is also listed as skipped (`StaleTrade`), as on BSC.
+#[allow(clippy::too_many_arguments)]
 fn emit_ends<E: anchor_lang::Discriminator>(
     event_authority: &AccountInfo,
     ra: &[AccountInfo],
     vault: &Pubkey,
+    event_id: u64,
     ended: &[Ended],
     item: impl Fn(usize) -> ([u8; 16], u8),
     with_settled: bool,
 ) -> Result<()> {
     let settled_n = ended.iter().filter(|e| matches!(e, Ended::Settled { .. })).count();
     let voided_n = ended.iter().filter(|e| matches!(e, Ended::Voided { .. })).count();
+    let released_n = ended.iter().filter(|e| matches!(e, Ended::Released { .. })).count();
     let skipped_n = ended.len() - settled_n - voided_n;
-    let body = 32 + 12 + settled_n * TRADE_SETTLED_LEN + voided_n * TRADE_VOIDED_LEN + skipped_n * TRADE_SKIPPED_LEN;
+    let body = 32 + 8 + 16
+        + settled_n * TRADE_SETTLED_LEN
+        + voided_n * TRADE_VOIDED_LEN
+        + skipped_n * TRADE_SKIPPED_LEN
+        + released_n * TRADE_RELEASED_LEN;
     let mut ev = EventBuf::new::<E>(body);
     ev.put(vault)?;
+    ev.put(&event_id)?;
     let wallet = |i: usize| -> Result<Pubkey> { Ok(player_ref(&ra[item(i).1 as usize])?.wallet) };
     if with_settled {
         ev.len_prefix(settled_n);
@@ -569,8 +691,21 @@ fn emit_ends<E: anchor_lang::Discriminator>(
     }
     ev.len_prefix(skipped_n);
     for (i, e) in ended.iter().enumerate() {
-        if let Ended::Skipped { why } = e {
-            ev.put(&TradeSkipped { index: i as u16, trade_id: item(i).0, wallet: wallet(i)?, why: *why })?;
+        match e {
+            Ended::Skipped { why } => ev.put(&TradeSkipped { index: i as u16, trade_id: item(i).0, wallet: wallet(i)?, why: *why })?,
+            Ended::Released { .. } => ev.put(&TradeSkipped {
+                index: i as u16,
+                trade_id: item(i).0,
+                wallet: wallet(i)?,
+                why: Refusal::StaleTrade as u8,
+            })?,
+            _ => {}
+        }
+    }
+    ev.len_prefix(released_n);
+    for (i, e) in ended.iter().enumerate() {
+        if let Ended::Released { released } = e {
+            ev.put(&TradeReleased { index: i as u16, trade_id: item(i).0, wallet: wallet(i)?, released: *released })?;
         }
     }
     ev.emit(event_authority)
@@ -583,14 +718,15 @@ fn refuse_void(i: usize, why: Refusal) -> Error {
     error!(VaultError::VoidRefused)
 }
 
-/// Returns each trade's whole stake, fee included, and releases the house's lock. The daily tally does not move.
-pub fn handle_void_trades<'info>(ctx: Context<'info, VoidTrades<'info>>, items: Vec<VoidItem>) -> Result<()> {
+/// Returns each trade's whole stake, fee included, and releases its lock in the batch event's pool. The daily tally
+/// does not move. A trade handed back by an exit is skipped (`StaleTrade`) and its lock released.
+pub fn handle_void_trades<'info>(ctx: Context<'info, VoidTrades<'info>>, event_id: u64, items: Vec<VoidItem>) -> Result<()> {
     let program_id = ctx.program_id;
     let vault_key = ctx.accounts.vault.key();
     let ra = ctx.remaining_accounts;
     check_players(ra, 0, items.iter().map(|it| it.player), &vault_key, program_id)?;
     let (unit, rounds_up) = (ctx.accounts.vault.unit, ctx.accounts.vault.fee_rounds_up);
-    let mut release = 0u64;
+    let mut moves = PoolMoves::default();
     let mut ended = Vec::with_capacity(items.len());
     for (i, it) in items.iter().enumerate() {
         if it.reason == [0u8; 32] {
@@ -598,10 +734,12 @@ pub fn handle_void_trades<'info>(ctx: Context<'info, VoidTrades<'info>>, items: 
         }
         let mut p = player_mut(&ra[it.player as usize])?;
         let k = p.slot_of(&it.trade_id).ok_or_else(|| refuse_void(i, Refusal::UnknownTrade))?;
+        require!(p.slots[k].event_id == event_id, VaultError::WrongEvent);
         match p.slots[k].status {
             SLOT_OPEN => {}
             SLOT_STALE => {
-                ended.push(Ended::Skipped { why: Refusal::StaleTrade as u8 });
+                let released = release_slot(&mut p.slots[k], &mut moves, unit, rounds_up)?;
+                ended.push(Ended::Released { released });
                 continue;
             }
             _ => {
@@ -616,13 +754,9 @@ pub fn handle_void_trades<'info>(ctx: Context<'info, VoidTrades<'info>>, items: 
         p.open_liability_units = p.open_liability_units.checked_sub(liability).ok_or(VaultError::Overflow)?;
         p.balance = p.balance.checked_add(back).ok_or(VaultError::Overflow)?;
         p.slots[k].status = SLOT_FINAL;
-        release = release.checked_add(liability).ok_or(VaultError::Overflow)?;
+        moves.unlock(liability)?;
         ended.push(Ended::Voided { reason: it.reason, returned: back });
     }
-    let back = base(release, unit)?;
-    let v = &mut ctx.accounts.vault;
-    v.house_free = v.house_free.checked_add(back).ok_or(VaultError::Overflow)?;
-    v.house_locked = v.house_locked.checked_sub(back).ok_or(VaultError::Overflow)?;
-    v.last_operator_at = now()?;
-    emit_ends::<VoidBatch>(&ctx.accounts.event_authority.to_account_info(), ra, &vault_key, &ended, |i| (items[i].trade_id, items[i].player), false)
+    moves.apply(&mut ctx.accounts.pool, unit)?;
+    emit_ends::<VoidBatch>(&ctx.accounts.event_authority.to_account_info(), ra, &vault_key, event_id, &ended, |i| (items[i].trade_id, items[i].player), false)
 }

@@ -3,7 +3,8 @@
 //!
 //! The batch instructions emit one event per batch, holding one item per trade with the fields of BSC's per-trade
 //! event of the same name. One event per trade would cost a CPI per trade against the 64-entry instruction trace.
-//! `index` is the item's position in the batch, as on BSC.
+//! `index` is the item's position in the batch, as on BSC. Every batch is of one event (InstantVault v1), so the event
+//! id is carried once, by the batch event, for every item in it.
 
 use anchor_lang::prelude::*;
 
@@ -57,8 +58,8 @@ pub struct TradeVoided {
     pub returned: u64,
 }
 
-/// A trade a settle or void named that was already final (a retried batch) or handed back by its player's exit.
-/// Nothing changed.
+/// A trade a settle or void named that was already final (a retried batch) or handed back by its player's exit
+/// (`StaleTrade`, whose lock then goes back to its pool: see `TradeReleased`). Nothing else changed.
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Debug, PartialEq, Eq)]
 pub struct TradeSkipped {
     pub index: u16,
@@ -67,9 +68,20 @@ pub struct TradeSkipped {
     pub why: u8,
 }
 
+/// A trade its player's exit had handed back, named by a settle or void: its lock (`released`, base units) went back
+/// to the event's pool, and the trade is final. BSC's `StaleReleased`.
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, Debug, PartialEq, Eq)]
+pub struct TradeReleased {
+    pub index: u16,
+    pub trade_id: [u8; 16],
+    pub wallet: Pubkey,
+    pub released: u64,
+}
+
 #[event]
 pub struct OpenBatch {
     pub vault: Pubkey,
+    pub event_id: u64,
     pub opened: Vec<TradeOpened>,
     pub rejected: Vec<OrderRejected>,
 }
@@ -77,16 +89,20 @@ pub struct OpenBatch {
 #[event]
 pub struct SettleBatch {
     pub vault: Pubkey,
+    pub event_id: u64,
     pub settled: Vec<TradeSettled>,
     pub voided: Vec<TradeVoided>,
     pub skipped: Vec<TradeSkipped>,
+    pub released: Vec<TradeReleased>,
 }
 
 #[event]
 pub struct VoidBatch {
     pub vault: Pubkey,
+    pub event_id: u64,
     pub voided: Vec<TradeVoided>,
     pub skipped: Vec<TradeSkipped>,
+    pub released: Vec<TradeReleased>,
 }
 
 #[event]
@@ -97,6 +113,7 @@ pub struct VaultInitialized {
     pub operator: Pubkey,
     pub oracle: Pubkey,
     pub guardian: Pubkey,
+    pub allocator: Pubkey,
     pub mint: Pubkey,
     pub fee_recipient: Pubkey,
     pub tag: [u8; 8],
@@ -151,6 +168,7 @@ pub struct PlayerClosed {
     pub wallet: Pubkey,
 }
 
+/// Money into the treasury.
 #[event]
 pub struct HouseFunded {
     pub vault: Pubkey,
@@ -158,11 +176,58 @@ pub struct HouseFunded {
     pub amount: u64,
 }
 
+/// Money out of the treasury.
 #[event]
 pub struct HouseWithdrawn {
     pub vault: Pubkey,
     pub to: Pubkey,
     pub amount: u64,
+}
+
+#[event]
+pub struct PoolOpened {
+    pub vault: Pubkey,
+    pub event_id: u64,
+    pub by: Pubkey,
+    pub amount: u64,
+}
+
+#[event]
+pub struct PoolFunded {
+    pub vault: Pubkey,
+    pub event_id: u64,
+    pub by: Pubkey,
+    pub amount: u64,
+}
+
+/// `amount` of the pool's free money back to the treasury, and its `fees` to the fee balance.
+#[event]
+pub struct PoolSwept {
+    pub vault: Pubkey,
+    pub event_id: u64,
+    pub by: Pubkey,
+    pub amount: u64,
+    pub fees: u64,
+}
+
+/// The pool's free money (`amount`) back to the treasury and its `fees` to the fee balance; the account is deleted.
+#[event]
+pub struct PoolClosed {
+    pub vault: Pubkey,
+    pub event_id: u64,
+    pub by: Pubkey,
+    pub amount: u64,
+    pub fees: u64,
+}
+
+/// A handed-back trade released by `release_stale`: its lock (`released`) went back to its event's pool.
+#[event]
+pub struct StaleReleased {
+    pub vault: Pubkey,
+    pub event_id: u64,
+    pub trade_id: [u8; 16],
+    pub wallet: Pubkey,
+    pub released: u64,
 }
 
 #[event]

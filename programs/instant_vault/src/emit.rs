@@ -21,6 +21,7 @@ pub const ORDER_REJECTED_LEN: usize = 2 + 16 + 32 + 1 + 2;
 pub const TRADE_SETTLED_LEN: usize = 2 + 16 + 32 + 1 + 8 + 8;
 pub const TRADE_VOIDED_LEN: usize = 2 + 16 + 32 + 32 + 8;
 pub const TRADE_SKIPPED_LEN: usize = 2 + 16 + 32 + 1;
+pub const TRADE_RELEASED_LEN: usize = 2 + 16 + 32 + 8;
 
 pub struct EventBuf(Vec<u8>);
 

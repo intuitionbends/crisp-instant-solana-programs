@@ -1,6 +1,6 @@
-//! Creating a vault and running the house: the admin funds and withdraws free house money, sets the fee ceiling
-//! within the limit fixed at initialize and the fees' recipient, hands the role over in two steps and unpauses; the
-//! guardian pauses; anyone sweeps the fees to their recipient.
+//! Creating a vault and running the treasury: the admin funds and withdraws the treasury, sets the fee ceiling within
+//! the limit fixed at initialize and the fees' recipient, hands the role over in two steps and unpauses; the guardian
+//! pauses; anyone sweeps the fees to their recipient. Pools are the allocator's (`pools.rs`).
 
 use anchor_lang::{prelude::*, system_program, Discriminator};
 use anchor_spl::token::{self, Mint, Token, TokenAccount, TransferChecked};
@@ -11,7 +11,7 @@ use crate::{
     error::VaultError,
     events::*,
     registry::immutable_program_slot,
-    state::{ModuleEntry, PendingKey, Vault},
+    state::{Heartbeat, ModuleEntry, PendingKey, Vault},
     vault_tag,
 };
 
@@ -21,6 +21,8 @@ pub struct InitializeArgs {
     pub operator: Pubkey,
     pub oracle: Pubkey,
     pub guardian: Pubkey,
+    /// Moves free money between the treasury and pools. Never the operator's or the oracle's key.
+    pub allocator: Pubkey,
     /// Token base units in one unit (one cent): 10,000 for USDC.
     pub unit: u64,
     /// The highest fee ceiling the vault will ever take. The ceiling itself starts at 0, as on BSC.
@@ -58,6 +60,8 @@ pub struct Initialize<'info> {
     pub tokens: Box<Account<'info, TokenAccount>>,
     #[account(token::mint = mint)]
     pub fee_recipient: Box<Account<'info, TokenAccount>>,
+    #[account(init, payer = payer, space = 8 + Heartbeat::INIT_SPACE, seeds = [HEARTBEAT_SEED, vault.key().as_ref()], bump)]
+    pub heartbeat: Box<Account<'info, Heartbeat>>,
     #[account(constraint = this_program.programdata_address()? == Some(program_data.key()) @ VaultError::NotUpgradeAuthority)]
     pub this_program: Program<'info, crate::program::InstantVault>,
     #[account(constraint = program_data.upgrade_authority_address == Some(payer.key()) @ VaultError::NotUpgradeAuthority)]
@@ -68,11 +72,17 @@ pub struct Initialize<'info> {
 
 pub fn handle_initialize<'info>(ctx: Context<'info, Initialize<'info>>, id: u64, a: InitializeArgs) -> Result<()> {
     let zero = Pubkey::default();
-    require!(a.admin != zero && a.operator != zero && a.oracle != zero && a.guardian != zero, VaultError::ZeroKey);
+    require!(
+        a.admin != zero && a.operator != zero && a.oracle != zero && a.guardian != zero && a.allocator != zero,
+        VaultError::ZeroKey
+    );
     require!(a.unit > 0 && a.fee_limit_bps as u64 <= instant_rules::BPS, VaultError::BadConfig);
     require!(a.silence_s > 0 && (a.day_offset_s as i64) < DAY_S, VaultError::BadConfig);
     require!(a.max_price_x100 >= instant_rules::MIN_PRICE_X100 && a.key_change_delay_s > 0, VaultError::BadConfig);
-    require!(a.operator != a.oracle, VaultError::RolesMustDiffer);
+    require!(
+        a.operator != a.oracle && a.allocator != a.operator && a.allocator != a.oracle,
+        VaultError::RolesMustDiffer
+    );
 
     let vault_key = ctx.accounts.vault.key();
     let t = now()?;
@@ -83,7 +93,8 @@ pub fn handle_initialize<'info>(ctx: Context<'info, Initialize<'info>>, id: u64,
     v.operator = a.operator;
     v.oracle = a.oracle;
     v.guardian = a.guardian;
-    v.pending_keys = [PendingKey::default(); 3];
+    v.allocator = a.allocator;
+    v.pending_keys = [PendingKey::default(); ROLES];
     v.fee_recipient = ctx.accounts.fee_recipient.key();
     v.mint = ctx.accounts.mint.key();
     v.tokens = ctx.accounts.tokens.key();
@@ -96,10 +107,16 @@ pub fn handle_initialize<'info>(ctx: Context<'info, Initialize<'info>>, id: u64,
     v.silence_s = a.silence_s;
     v.day_offset_s = a.day_offset_s;
     v.key_change_delay_s = a.key_change_delay_s;
-    v.last_operator_at = t;
+    v.treasury = 0;
+    v.fees = 0;
     v.bump = ctx.bumps.vault;
     v.tokens_bump = ctx.bumps.tokens;
+    v.heartbeat_bump = ctx.bumps.heartbeat;
     let tag = v.tag;
+    let h = &mut ctx.accounts.heartbeat;
+    h.vault = vault_key;
+    h.last_operator_at = t;
+    h.bump = ctx.bumps.heartbeat;
 
     let ra = ctx.remaining_accounts;
     require!(ra.len().is_multiple_of(3), VaultError::BadAccounts);
@@ -129,6 +146,7 @@ pub fn handle_initialize<'info>(ctx: Context<'info, Initialize<'info>>, id: u64,
         operator: a.operator,
         oracle: a.oracle,
         guardian: a.guardian,
+        allocator: a.allocator,
         mint: ctx.accounts.mint.key(),
         fee_recipient: ctx.accounts.fee_recipient.key(),
         tag,
@@ -187,9 +205,10 @@ pub struct FundHouse<'info> {
     pub token_program: Program<'info, Token>,
 }
 
+/// Pulls `amount` from the admin into the treasury.
 pub fn handle_fund_house<'info>(ctx: Context<'info, FundHouse<'info>>, amount: u64) -> Result<()> {
     let v = &mut ctx.accounts.vault;
-    v.house_free = v.house_free.checked_add(amount).ok_or(VaultError::Overflow)?;
+    v.treasury = v.treasury.checked_add(amount).ok_or(VaultError::Overflow)?;
     token::transfer_checked(
         CpiContext::new(
             ctx.accounts.token_program.key(),
@@ -221,10 +240,10 @@ pub struct WithdrawHouse<'info> {
     pub token_program: Program<'info, Token>,
 }
 
-/// Free house money only: money locked behind open trades stays.
+/// Treasury money only: never a pool's, a player's or the fees.
 pub fn handle_withdraw_house<'info>(ctx: Context<'info, WithdrawHouse<'info>>, amount: u64) -> Result<()> {
-    require!(amount <= ctx.accounts.vault.house_free, VaultError::InsufficientHouse);
-    ctx.accounts.vault.house_free -= amount;
+    require!(amount <= ctx.accounts.vault.treasury, VaultError::InsufficientHouse);
+    ctx.accounts.vault.treasury -= amount;
     let a = &ctx.accounts;
     pay_out(&a.vault, &a.tokens, &a.mint, &a.to, &a.token_program, amount)?;
     emit_cpi!(HouseWithdrawn { vault: a.vault.key(), to: a.to.key(), amount });
@@ -331,7 +350,8 @@ pub struct Pause<'info> {
     pub vault: Box<Account<'info, Vault>>,
 }
 
-/// Stops new deposits and new fills. Settling, voids, withdrawals, exits and fee sweeps keep working.
+/// Stops new deposits and new fills. Settling, voids, withdrawals, exits, releases, pool moves and fee sweeps keep
+/// working.
 pub fn handle_pause<'info>(ctx: Context<'info, Pause<'info>>) -> Result<()> {
     ctx.accounts.vault.paused = true;
     emit_cpi!(Paused { vault: ctx.accounts.vault.key(), by: ctx.accounts.guardian.key() });

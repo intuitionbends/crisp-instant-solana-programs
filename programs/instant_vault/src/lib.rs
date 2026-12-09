@@ -1,17 +1,23 @@
 //! The Instant Markets vault on Solana: custody and settlement for trades decided in seconds.
 //!
-//! It holds three balances in one token, kept apart in its books: each player's balance, the house pool (free and
-//! locked) and the fees. The operator fills orders signed by players' session keys, each opening a trade, and
-//! settles them from readings signed by the oracle. A rule module named in each order says whether it may open and
-//! how it came out; the vault does every check about money and all the arithmetic.
+//! **InstantVault v1: one pool per event.** It holds, in one token, each player's balance, a treasury, one pool per
+//! event (a race, a match) and the fees, kept apart in its books. Every trade draws on its own event's pool and on
+//! nothing else, so an event can lose at most what its pool holds; all of the event's markets share it. The allocator
+//! moves free money between the treasury and the pools. The operator fills orders signed by players' session keys,
+//! each opening a trade, and settles them from readings signed by the oracle, each naming its event. A rule module
+//! named in each order says whether it may open and how it came out; the vault does every check about money and all
+//! the arithmetic.
 //!
-//! This is `InstantVault` v3 from `crisp-instant-evm`, with the same money rules, checks in the same order, refusal
-//! numbers, events, roles and batch behaviour, built the Solana way:
+//! This is `InstantVault` v1 from `crisp-instant-evm`, with the same money rules, checks in the same order, refusal
+//! numbers, pools, roles and batch behaviour (the shared spec of 8 December 2026), built the Solana way:
 //!
 //! - one program, many vault instances (`["vault", id]`); the wallet and session keys sign transactions instead of
 //!   EIP-712 messages; readings are ed25519, verified by the Ed25519 program in the same transaction;
 //! - a trade lives in a slot of its player's account; rule modules are separate programs that can never change,
 //!   asked by CPI once per chunk; events come once per batch;
+//! - a pool is an account (`["pool", vault, event_id]`) that exists while it is open; every batch is of one event and
+//!   writes only its pool and its players, never the vault, so events run in parallel; the operator's liveness is a
+//!   heartbeat account;
 //! - batches are sized for v1 transactions (4,096 bytes, 12 signatures, 64 accounts) and run in parallel.
 //!
 //! Words follow the Instant Markets glossary: an order is filled, which opens a trade; a trade is settled won, lost
@@ -35,7 +41,7 @@ pub use state::*;
 declare_id!("3k7WAiW3KGMyumGxHYYMEmgF86wwekDs3jeUMeFJZ6pQ");
 
 /// The 8 bytes that name a vault, its program and its cluster inside every signed reading: the start of
-/// sha256(`"instant-vault/3/reading"` ‖ program id ‖ vault ‖ cluster genesis hash). The counterpart of BSC's
+/// sha256(`"instant-vault/1/reading"` ‖ program id ‖ vault ‖ cluster genesis hash). The counterpart of BSC's
 /// EIP-712 domain (name, version, chain id, contract).
 pub fn vault_tag(program_id: &Pubkey, vault: &Pubkey, genesis_hash: &[u8; 32]) -> [u8; 8] {
     let h = solana_sha256_hasher::hashv(&[instant_rules::READING_DOMAIN, program_id.as_ref(), vault.as_ref(), genesis_hash]);
@@ -46,7 +52,7 @@ pub fn vault_tag(program_id: &Pubkey, vault: &Pubkey, genesis_hash: &[u8; 32]) -
 pub mod instant_vault {
     use super::*;
 
-    // ----------------------------------------------------------------------------------- setup and the house
+    // -------------------------------------------------------------------------------- setup and the treasury
 
     pub fn initialize<'info>(ctx: Context<'info, Initialize<'info>>, id: u64, args: InitializeArgs) -> Result<()> {
         admin::handle_initialize(ctx, id, args)
@@ -86,6 +92,28 @@ pub mod instant_vault {
 
     pub fn unpause<'info>(ctx: Context<'info, AdminOnly<'info>>) -> Result<()> {
         admin::handle_unpause(ctx)
+    }
+
+    // ------------------------------------------------------------------------------------------------ pools
+
+    pub fn open_pool<'info>(ctx: Context<'info, OpenPool<'info>>, event_id: u64, amount: u64) -> Result<()> {
+        pools::handle_open_pool(ctx, event_id, amount)
+    }
+
+    pub fn fund_pool<'info>(ctx: Context<'info, MovePool<'info>>, amount: u64) -> Result<()> {
+        pools::handle_fund_pool(ctx, amount)
+    }
+
+    pub fn sweep_pool<'info>(ctx: Context<'info, MovePool<'info>>, amount: u64) -> Result<()> {
+        pools::handle_sweep_pool(ctx, amount)
+    }
+
+    pub fn close_pool<'info>(ctx: Context<'info, ClosePool<'info>>) -> Result<()> {
+        pools::handle_close_pool(ctx)
+    }
+
+    pub fn release_stale<'info>(ctx: Context<'info, ReleaseStale<'info>>, trade_ids: Vec<[u8; 16]>) -> Result<()> {
+        pools::handle_release_stale(ctx, trade_ids)
     }
 
     // ----------------------------------------------------------------------------------------- key rotation
@@ -150,17 +178,26 @@ pub mod instant_vault {
         player::handle_close_player(ctx)
     }
 
+    pub fn heartbeat<'info>(ctx: Context<'info, Beat<'info>>) -> Result<()> {
+        player::handle_heartbeat(ctx)
+    }
+
     // ----------------------------------------------------------------------------------------------- trades
 
-    pub fn open_trades<'info>(ctx: Context<'info, OpenTrades<'info>>, modules: u8, fills: Vec<Fill>) -> Result<()> {
-        trading::handle_open_trades(ctx, modules, fills)
+    pub fn open_trades<'info>(ctx: Context<'info, OpenTrades<'info>>, event_id: u64, modules: u8, fills: Vec<Fill>) -> Result<()> {
+        trading::handle_open_trades(ctx, event_id, modules, fills)
     }
 
-    pub fn settle_trades<'info>(ctx: Context<'info, SettleTrades<'info>>, modules: u8, items: Vec<SettleItem>) -> Result<()> {
-        trading::handle_settle_trades(ctx, modules, items)
+    pub fn settle_trades<'info>(
+        ctx: Context<'info, SettleTrades<'info>>,
+        event_id: u64,
+        modules: u8,
+        items: Vec<SettleItem>,
+    ) -> Result<()> {
+        trading::handle_settle_trades(ctx, event_id, modules, items)
     }
 
-    pub fn void_trades<'info>(ctx: Context<'info, VoidTrades<'info>>, items: Vec<VoidItem>) -> Result<()> {
-        trading::handle_void_trades(ctx, items)
+    pub fn void_trades<'info>(ctx: Context<'info, VoidTrades<'info>>, event_id: u64, items: Vec<VoidItem>) -> Result<()> {
+        trading::handle_void_trades(ctx, event_id, items)
     }
 }

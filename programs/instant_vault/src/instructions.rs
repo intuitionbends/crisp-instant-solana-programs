@@ -2,12 +2,14 @@ pub mod admin;
 pub mod keys;
 pub mod modules;
 pub mod player;
+pub mod pools;
 pub mod trading;
 
 pub use admin::*;
 pub use keys::*;
 pub use modules::*;
 pub use player::*;
+pub use pools::*;
 pub use trading::*;
 
 use anchor_lang::{prelude::*, Discriminator};

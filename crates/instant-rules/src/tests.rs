@@ -194,16 +194,31 @@ fn day_boundary() {
 #[test]
 fn reading_message_round_trips() {
     let reading = Reading::with_i64(42, 9, -3, -812);
-    let (m, n) = reading_message(*b"tag12345", &reading);
-    assert_eq!(n, 40);
-    assert_eq!(parse_reading_message(&m[..n]), Some((*b"tag12345", reading)));
+    let (m, n) = reading_message(*b"tag12345", 7_001, &reading);
+    assert_eq!(n, 48);
+    assert_eq!(&m[8..16], &7_001u64.to_le_bytes(), "the event id follows the tag");
+    assert_eq!(
+        parse_reading_message(&m[..n]),
+        Some((*b"tag12345", EventReading { event_id: 7_001, reading }))
+    );
     // The header alone, or a line past 32 bytes, is not a reading.
-    assert_eq!(parse_reading_message(&m[..32]), None);
-    assert_eq!(parse_reading_message(&[0u8; 65]), None);
+    assert_eq!(parse_reading_message(&m[..40]), None);
+    assert_eq!(parse_reading_message(&[0u8; 73]), None);
     // A module's line may be any size from 1 to 32 bytes.
     let wide = Reading::new(42, 9, -3, &[0xAB; 32]).unwrap();
-    let (m, n) = reading_message(*b"tag12345", &wide);
-    assert_eq!((n, parse_reading_message(&m[..n])), (64, Some((*b"tag12345", wide))));
+    let (m, n) = reading_message(*b"tag12345", 7_001, &wide);
+    assert_eq!(
+        (n, parse_reading_message(&m[..n])),
+        (72, Some((*b"tag12345", EventReading { event_id: 7_001, reading: wide })))
+    );
+    // The same reading of another event is another message.
+    assert_ne!(reading_message(*b"tag12345", 7_002, &reading).0, reading_message(*b"tag12345", 7_001, &reading).0);
+}
+
+#[test]
+fn pool_closed_is_24() {
+    assert_eq!(Refusal::PoolClosed as u8, 24);
+    assert_eq!(Refusal::NoTradeSlot as u8, 23);
 }
 
 proptest! {

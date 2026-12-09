@@ -38,8 +38,9 @@ impl Side {
     }
 }
 
-/// Why an order was not filled, or why a trade was not settled or voided. 0 to 22 are the BSC vault's numbers in
-/// its order, so the engine and the console read results from both chains alike. Append only.
+/// Why an order was not filled, or why a trade was not settled or voided. The numbers are the BSC vault's (InstantVault
+/// v1): 0 to 22 and 24 mean the same on both chains, so the engine and the console read results from both alike; 23 is
+/// Solana's own (BSC keeps the number unused). Append only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Refusal {
@@ -67,9 +68,12 @@ pub enum Refusal {
     AlreadyFinal = 20,
     NotDecided = 21,
     BadVoidReason = 22,
-    /// Solana only: every one of the player's trade slots holds an open trade, or a closed one whose order could
-    /// still be sent again (its deadline has not passed).
+    /// Solana only: every one of the player's trade slots holds an open trade, a handed-back one whose lock is not
+    /// released yet, or a closed one whose order could still be sent again (its deadline has not passed).
     NoTradeSlot = 23,
+    /// The order's event has no open pool (never opened, or closed). Both chains; checked after `DailyLossLimit` and
+    /// before `HouseShort`.
+    PoolClosed = 24,
 }
 
 /// What a winning stake pays at a price, rounded down to a whole unit. Never more than stake × price.
@@ -163,43 +167,53 @@ pub fn settle(outcome: Outcome, stake_units: u64, fee_bps: u16, price_x100: u16,
     Settlement { back, house_gain, fee, release: a.liability, loss: stake_units as i64 - back as i64 }
 }
 
-/// The bytes before a reading's line in what the oracle signs: `tag[8] ‖ market_id u64 ‖ seq u64 ‖ clock i64`,
-/// little-endian. The 8-byte tag names the vault, its program and its cluster, so a reading signed for one never
-/// verifies on another.
-pub const READING_HEADER_LEN: usize = 32;
+/// The bytes before a reading's line in what the oracle signs:
+/// `tag[8] ‖ event_id u64 ‖ market_id u64 ‖ seq u64 ‖ clock i64`, little-endian. The 8-byte tag names the vault, its
+/// program and its cluster, so a reading signed for one never verifies on another; the event id names the event the
+/// reading is of (InstantVault v1: one pool per event), so it serves only that event's trades. The rule module still
+/// receives only the `Reading`.
+pub const READING_HEADER_LEN: usize = 40;
 
 /// The longest message the oracle signs: the header and a 32-byte line.
 pub const READING_MESSAGE_MAX: usize = READING_HEADER_LEN + MAX_LINE;
 
-/// The domain the vault's tag is hashed under.
-pub const READING_DOMAIN: &[u8] = b"instant-vault/3/reading";
+/// The domain the vault's tag is hashed under (InstantVault v1).
+pub const READING_DOMAIN: &[u8] = b"instant-vault/1/reading";
 
-/// The bytes the oracle signs for a reading, and how many of the 64 are used.
-pub fn reading_message(tag: [u8; 8], r: &Reading) -> ([u8; READING_MESSAGE_MAX], usize) {
+/// A reading as the oracle signs it: the event it is a reading of, and the module-facing reading.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EventReading {
+    pub event_id: u64,
+    pub reading: Reading,
+}
+
+/// The bytes the oracle signs for a reading of `event_id`, and how many of the 72 are used.
+pub fn reading_message(tag: [u8; 8], event_id: u64, r: &Reading) -> ([u8; READING_MESSAGE_MAX], usize) {
     let mut m = [0u8; READING_MESSAGE_MAX];
     m[0..8].copy_from_slice(&tag);
-    m[8..16].copy_from_slice(&r.market_id.to_le_bytes());
-    m[16..24].copy_from_slice(&r.seq.to_le_bytes());
-    m[24..32].copy_from_slice(&r.clock.to_le_bytes());
+    m[8..16].copy_from_slice(&event_id.to_le_bytes());
+    m[16..24].copy_from_slice(&r.market_id.to_le_bytes());
+    m[24..32].copy_from_slice(&r.seq.to_le_bytes());
+    m[32..40].copy_from_slice(&r.clock.to_le_bytes());
     let n = r.line_len as usize;
-    m[32..32 + n].copy_from_slice(r.line());
+    m[40..40 + n].copy_from_slice(r.line());
     (m, READING_HEADER_LEN + n)
 }
 
-/// A signed message read back: its tag and its reading, or None unless it is one reading's bytes with a line of 1
-/// to 32 bytes.
-pub fn parse_reading_message(m: &[u8]) -> Option<([u8; 8], Reading)> {
+/// A signed message read back: its tag and its event's reading, or None unless it is one reading's bytes with a line
+/// of 1 to 32 bytes.
+pub fn parse_reading_message(m: &[u8]) -> Option<([u8; 8], EventReading)> {
     if m.len() <= READING_HEADER_LEN || m.len() > READING_MESSAGE_MAX {
         return None;
     }
     let word = |i: usize| -> [u8; 8] { m[i..i + 8].try_into().unwrap() };
     let r = Reading::new(
-        u64::from_le_bytes(word(8)),
         u64::from_le_bytes(word(16)),
-        i64::from_le_bytes(word(24)),
+        u64::from_le_bytes(word(24)),
+        i64::from_le_bytes(word(32)),
         &m[READING_HEADER_LEN..],
     )?;
-    Some((word(0), r))
+    Some((word(0), EventReading { event_id: u64::from_le_bytes(word(8)), reading: r }))
 }
 
 #[cfg(test)]
